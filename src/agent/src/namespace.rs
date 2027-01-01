@@ -6,13 +6,15 @@
 use anyhow::{anyhow, bail, Context, Result};
 use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::sched::{unshare, CloneFlags};
-use nix::unistd::{getpid, gettid};
+use nix::unistd::{getpid, gettid, sethostname};
+use oci_spec::runtime::{Linux, LinuxIdMapping, LinuxNamespaceType, Mount};
 use slog::Logger;
 use std::fmt;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,6 +29,10 @@ pub const NSTYPEPID: &str = "pid";
 const PIDNS_KEEPER_READY: u8 = 1;
 const PIDNS_KEEPER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const PIDNS_KEEPER_ROOT: &str = "/run/kata-containers/sandbox/pidns-keeper";
+const SANDBOX_SYSFS: &str = "/run/kata-containers/sandbox/sysfs";
+// A mount namespace that a user namespace owns locks these flags on the
+// mounts that it gets from the guest, so a bind of the copy must keep them.
+const SANDBOX_SYSFS_OPTIONS: [&str; 5] = ["bind", "ro", "nosuid", "nodev", "noexec"];
 
 /// A namespace whose PID 1 was an init container cannot be reused after that
 /// container exits, even if its namespace file was pinned, so the sandbox
@@ -135,8 +141,7 @@ impl PidNamespaceKeeper {
     }
 
     pub fn path(&self) -> String {
-        // rustjail reexecs before joining, so refer to the agent's fd table.
-        format!("/proc/{}/fd/{}", getpid(), self.namespace.as_raw_fd())
+        agent_fd_path(&self.namespace)
     }
 
     pub fn stop(&mut self) -> Result<()> {
@@ -293,6 +298,293 @@ fn reap_pidns_keeper(signals: nix::sys::signal::SigSet) -> Result<()> {
         }
         signals.wait()?;
     }
+}
+
+/// The user namespace that a sandbox's containers share when they ask for a
+/// user namespace.
+///
+/// The guest's user namespace owns the sandbox's shared IPC and UTS
+/// namespaces, and a process in another user namespace cannot join those.
+/// So this user namespace comes with IPC and UTS namespaces of its own. The
+/// first container that asks for a user namespace creates it with its UID
+/// and GID mappings, and the others must have the same mappings.
+#[derive(Debug)]
+pub struct SandboxUserNamespace {
+    user: File,
+    ipc: File,
+    uts: File,
+    uid_mappings: Vec<(u32, u32, u32)>,
+    gid_mappings: Vec<(u32, u32, u32)>,
+    sysfs: Option<PathBuf>,
+}
+
+impl SandboxUserNamespace {
+    pub async fn start(
+        hostname: &str,
+        uid_mappings: &[LinuxIdMapping],
+        gid_mappings: &[LinuxIdMapping],
+    ) -> Result<Self> {
+        let hostname = hostname.to_string();
+        let (uids, gids) = (uid_mappings.to_vec(), gid_mappings.to_vec());
+        tokio::task::spawn_blocking(move || {
+            Self::create(
+                holder_command(),
+                &hostname,
+                &uids,
+                &gids,
+                Path::new(SANDBOX_SYSFS),
+            )
+        })
+        .await
+        .context("sandbox user namespace setup task")?
+    }
+
+    fn create(
+        holder: Command,
+        hostname: &str,
+        uids: &[LinuxIdMapping],
+        gids: &[LinuxIdMapping],
+        sysfs: &Path,
+    ) -> Result<Self> {
+        let uid_mappings = id_mappings(uids);
+        let gid_mappings = id_mappings(gids);
+        // rustjail becomes root in the user namespace when it joins it.
+        if !maps_root(&uid_mappings) || !maps_root(&gid_mappings) {
+            bail!("a sandbox user namespace must map UID and GID 0");
+        }
+        let hostname = hostname.to_string();
+        let [user, ipc, uts] = hold_namespaces(
+            holder,
+            move || {
+                // With CLONE_NEWUSER, unshare creates the user namespace first
+                // and makes it the owner of the other namespaces it creates.
+                unshare(
+                    CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_NEWUTS,
+                )?;
+                if !hostname.is_empty() {
+                    sethostname(&hostname)?;
+                }
+                Ok(())
+            },
+            |pid| {
+                write_id_mappings(pid, "uid_map", &uid_mappings)?;
+                write_id_mappings(pid, "gid_map", &gid_mappings)?;
+                let open = |kind: &str| {
+                    File::open(format!("/proc/{pid}/ns/{kind}"))
+                        .with_context(|| format!("open the sandbox {kind} namespace"))
+                };
+                Ok([open("user")?, open("ipc")?, open("uts")?])
+            },
+        )?;
+        // Dropping it on an error below releases what was set up.
+        let namespace = Self {
+            user,
+            ipc,
+            uts,
+            uid_mappings,
+            gid_mappings,
+            sysfs: Some(sysfs.to_path_buf()),
+        };
+        mount_sysfs_copy(sysfs)?;
+        Ok(namespace)
+    }
+
+    pub fn user_path(&self) -> String {
+        agent_fd_path(&self.user)
+    }
+
+    pub fn ipc_path(&self) -> String {
+        agent_fd_path(&self.ipc)
+    }
+
+    pub fn uts_path(&self) -> String {
+        agent_fd_path(&self.uts)
+    }
+
+    /// Containers share the user namespace only if they map IDs the same way.
+    pub fn check_mappings(&self, uids: &[LinuxIdMapping], gids: &[LinuxIdMapping]) -> Result<()> {
+        if id_mappings(uids) != self.uid_mappings || id_mappings(gids) != self.gid_mappings {
+            bail!("container ID mappings differ from the sandbox user namespace mappings");
+        }
+        Ok(())
+    }
+
+    /// A container in the user namespace cannot mount sysfs, which needs
+    /// privilege over the guest network namespace that it shares. Bind a
+    /// read-only copy of the guest's sysfs, without its submounts such as the
+    /// guest cgroup hierarchy, in place of each read-only sysfs mount.
+    pub fn replace_sysfs_mounts(&self, mounts: &mut [Mount]) -> Result<()> {
+        let source = self
+            .sysfs
+            .as_ref()
+            .ok_or_else(|| anyhow!("the sandbox sysfs copy was released"))?;
+        bind_sysfs_copy(mounts, source);
+        Ok(())
+    }
+
+    /// Unmounts the sysfs copy. The namespaces go away with the last handle.
+    pub fn release(&mut self) -> Result<()> {
+        let Some(sysfs) = self.sysfs.take() else {
+            return Ok(());
+        };
+        let unmounted = match umount2(sysfs.as_path(), MntFlags::MNT_DETACH) {
+            // Not mounted, when setup failed before the bind.
+            Ok(()) | Err(nix::errno::Errno::EINVAL) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+            Err(error) => Err(error).context("unmount the sandbox sysfs copy"),
+        };
+        let removed = match fs::remove_dir(&sysfs) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).context("remove the sandbox sysfs directory")
+            }
+            _ => Ok(()),
+        };
+        unmounted.and(removed)
+    }
+}
+
+impl Drop for SandboxUserNamespace {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            warn!(slog_scope::logger(), "failed to release the sandbox user namespace"; "error" => %error);
+        }
+    }
+}
+
+/// Whether a container asks for a new namespace of a type, rather than giving
+/// the path of one to join.
+pub fn creates_namespace(linux: &Linux, typ: LinuxNamespaceType) -> bool {
+    linux.namespaces().iter().flatten().any(|namespace| {
+        namespace.typ() == typ
+            && namespace
+                .path()
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+    })
+}
+
+/// Whether a container asks for a new user namespace. Such a container gets
+/// the sandbox user namespace.
+pub fn requests_user_namespace(linux: &Linux) -> bool {
+    creates_namespace(linux, LinuxNamespaceType::User)
+}
+
+// rustjail reexecs before joining, so refer to the agent's fd table.
+fn agent_fd_path(file: &File) -> String {
+    format!("/proc/{}/fd/{}", getpid(), file.as_raw_fd())
+}
+
+fn id_mappings(mappings: &[LinuxIdMapping]) -> Vec<(u32, u32, u32)> {
+    let mut result: Vec<_> = mappings
+        .iter()
+        .filter(|m| m.size() != 0)
+        .map(|m| (m.container_id(), m.host_id(), m.size()))
+        .collect();
+    result.sort_unstable();
+    result
+}
+
+fn maps_root(mappings: &[(u32, u32, u32)]) -> bool {
+    mappings
+        .iter()
+        .any(|&(container_id, _, _)| container_id == 0)
+}
+
+fn write_id_mappings(pid: u32, file: &str, mappings: &[(u32, u32, u32)]) -> Result<()> {
+    let data: String = mappings
+        .iter()
+        .map(|(container_id, host_id, size)| format!("{container_id} {host_id} {size}\n"))
+        .collect();
+    fs::write(format!("/proc/{pid}/{file}"), data)
+        .with_context(|| format!("write the sandbox user namespace {file}"))
+}
+
+fn bind_sysfs_copy(mounts: &mut [Mount], source: &Path) {
+    for m in mounts.iter_mut() {
+        let read_only_sysfs = m.typ().as_deref() == Some("sysfs")
+            && m.options().iter().flatten().any(|option| option == "ro");
+        if read_only_sysfs {
+            m.set_typ(Some("bind".to_string()));
+            m.set_source(Some(source.to_path_buf()));
+            m.set_options(Some(
+                SANDBOX_SYSFS_OPTIONS
+                    .iter()
+                    .map(|o| o.to_string())
+                    .collect(),
+            ));
+        }
+    }
+}
+
+fn mount_sysfs_copy(target: &Path) -> Result<()> {
+    fs::create_dir_all(target).context("create the sandbox sysfs directory")?;
+    // Without MS_REC, so that the copy has no submounts.
+    mount(
+        Some("/sys"),
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .context("bind the guest sysfs")?;
+    mount(
+        None::<&str>,
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND
+            | MsFlags::MS_REMOUNT
+            | MsFlags::MS_RDONLY
+            | MsFlags::MS_NOSUID
+            | MsFlags::MS_NODEV
+            | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .context("make the sandbox sysfs copy read-only")
+}
+
+/// Starts `holder` in the namespaces that `enter` sets up before it runs the
+/// holder, and returns what `open` makes from the holder's PID: handles that
+/// keep the namespaces after the holder is gone.
+fn hold_namespaces<T>(
+    mut holder: Command,
+    enter: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    open: impl FnOnce(u32) -> Result<T>,
+) -> Result<T> {
+    // SAFETY: enter runs between fork and exec, and only makes system calls.
+    unsafe { holder.pre_exec(enter) };
+    holder
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Keep the SIGCHLD reaper from releasing the PID while it names the holder.
+    let _reaper = rustjail::container::WAIT_PID_LOCKER.blocking_lock();
+    let mut child = holder.spawn().context("start the namespace holder")?;
+    let opened = open(child.id());
+    let stopped = child
+        .kill()
+        .and_then(|()| child.wait())
+        .context("stop the namespace holder");
+    match opened {
+        Ok(handles) => stopped.map(|_| handles),
+        Err(error) => {
+            if let Err(stop_error) = stopped {
+                warn!(slog_scope::logger(), "failed to stop the namespace holder"; "error" => %stop_error);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn holder_command() -> Command {
+    let mut command = Command::new("/proc/self/exe");
+    command.arg("hold-namespaces");
+    command
+}
+
+/// The agent stops the holder once it has handles to the holder's namespaces.
+/// The end of the input also stops it, if the agent goes away first.
+pub fn run_namespace_holder() -> Result<()> {
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink())?;
+    Ok(())
 }
 
 #[instrument]
@@ -455,13 +747,79 @@ impl fmt::Debug for NamespaceType {
 
 #[cfg(test)]
 mod tests {
-    use super::{confine_pidns_keeper, Namespace, NamespaceType, PidNamespaceKeeper};
+    use super::{
+        bind_sysfs_copy, confine_pidns_keeper, Namespace, NamespaceType, PidNamespaceKeeper,
+        SandboxUserNamespace, SANDBOX_SYSFS_OPTIONS,
+    };
     use crate::mount::remove_mounts;
     use nix::sched::CloneFlags;
+    use oci_spec::runtime::{LinuxIdMapping, LinuxIdMappingBuilder, Mount, MountBuilder};
     use rstest::rstest;
     use std::fs::File;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Output};
     use tempfile::Builder;
     use test_utils::skip_if_not_root;
+
+    const TEST_HOSTNAME: &str = "sandbox-user-namespace";
+
+    fn id_mapping(container_id: u32, host_id: u32, size: u32) -> LinuxIdMapping {
+        LinuxIdMappingBuilder::default()
+            .container_id(container_id)
+            .host_id(host_id)
+            .size(size)
+            .build()
+            .unwrap()
+    }
+
+    impl SandboxUserNamespace {
+        pub(crate) fn test_namespace(sysfs: &Path) -> Self {
+            let mappings = [id_mapping(0, 100000, 65536)];
+            // cat holds the namespaces until it is stopped.
+            Self::create(
+                Command::new("cat"),
+                TEST_HOSTNAME,
+                &mappings,
+                &mappings,
+                sysfs,
+            )
+            .unwrap()
+        }
+    }
+
+    // Runs a program the way rustjail starts a process in the sandbox user
+    // namespace: it joins the user namespace, becomes root there, and then
+    // joins the other namespaces in order.
+    fn run_in_user_namespace(
+        user: &str,
+        others: &[(CloneFlags, String)],
+        program: &[&str],
+    ) -> std::io::Result<Output> {
+        let mut joins = vec![(CloneFlags::CLONE_NEWUSER, File::open(user)?)];
+        for (flags, path) in others {
+            joins.push((*flags, File::open(path)?));
+        }
+        let mut command = Command::new(program[0]);
+        command.args(&program[1..]);
+        // SAFETY: the closure runs between fork and exec, and only makes
+        // system calls.
+        unsafe {
+            command.pre_exec(move || {
+                for (flags, namespace) in &joins {
+                    nix::sched::setns(namespace, *flags)?;
+                    if *flags == CloneFlags::CLONE_NEWUSER {
+                        let gid = nix::unistd::Gid::from_raw(0);
+                        nix::unistd::setresgid(gid, gid, gid)?;
+                        let uid = nix::unistd::Uid::from_raw(0);
+                        nix::unistd::setresuid(uid, uid, uid)?;
+                    }
+                }
+                Ok(())
+            })
+        };
+        command.output()
+    }
 
     fn process_in_namespace(path: &str) -> std::process::Output {
         let path = path.to_string();
@@ -889,5 +1247,145 @@ mod tests {
     fn test_namespace_type_get_flags(#[case] ns_type: NamespaceType, #[case] ns_flag: CloneFlags) {
         // Run the tests
         assert_eq!(ns_flag, ns_type.get_flags())
+    }
+
+    #[rstest]
+    #[case::sandbox_namespaces(false, None)]
+    #[case::guest_namespaces(true, Some(libc::EPERM))]
+    fn sandbox_user_namespace_owns_ipc_and_uts(#[case] guest: bool, #[case] error: Option<i32>) {
+        skip_if_not_root!();
+        let root = tempfile::tempdir().unwrap();
+        let namespace = SandboxUserNamespace::test_namespace(&root.path().join("sysfs"));
+        let (ipc, uts) = if guest {
+            (
+                "/proc/self/ns/ipc".to_string(),
+                "/proc/self/ns/uts".to_string(),
+            )
+        } else {
+            (namespace.ipc_path(), namespace.uts_path())
+        };
+        let joins = [
+            (CloneFlags::CLONE_NEWIPC, ipc),
+            (CloneFlags::CLONE_NEWUTS, uts),
+        ];
+        let link = |path: String| std::fs::read_link(path).unwrap().display().to_string();
+        let expected = [
+            link(namespace.user_path()),
+            link(namespace.ipc_path()),
+            link(namespace.uts_path()),
+            TEST_HOSTNAME.to_string(),
+        ];
+        // Two containers of the sandbox get the same namespaces.
+        for _ in 0..2 {
+            let result = run_in_user_namespace(
+                &namespace.user_path(),
+                &joins,
+                &[
+                    "sh",
+                    "-c",
+                    "readlink /proc/self/ns/user /proc/self/ns/ipc /proc/self/ns/uts && \
+                     cat /proc/sys/kernel/hostname",
+                ],
+            );
+            match error {
+                None => {
+                    let output = result.unwrap();
+                    assert!(output.status.success(), "{:?}", output);
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
+                }
+                Some(errno) => assert_eq!(result.unwrap_err().raw_os_error(), Some(errno)),
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::same_mappings(
+        vec![id_mapping(0, 100000, 65536)],
+        vec![id_mapping(0, 100000, 65536)],
+        true
+    )]
+    #[case::other_uid_mappings(
+        vec![id_mapping(0, 200000, 65536)],
+        vec![id_mapping(0, 100000, 65536)],
+        false
+    )]
+    #[case::other_gid_mappings(
+        vec![id_mapping(0, 100000, 65536)],
+        vec![id_mapping(0, 100000, 1000)],
+        false
+    )]
+    #[case::no_mappings(vec![], vec![], false)]
+    fn sandbox_user_namespace_checks_mappings(
+        #[case] uids: Vec<LinuxIdMapping>,
+        #[case] gids: Vec<LinuxIdMapping>,
+        #[case] same: bool,
+    ) {
+        skip_if_not_root!();
+        let root = tempfile::tempdir().unwrap();
+        let namespace = SandboxUserNamespace::test_namespace(&root.path().join("sysfs"));
+        assert_eq!(namespace.check_mappings(&uids, &gids).is_ok(), same);
+    }
+
+    #[rstest]
+    #[case::uids_without_root(
+        vec![id_mapping(1, 100000, 65536)],
+        vec![id_mapping(0, 100000, 65536)]
+    )]
+    #[case::gids_without_root(
+        vec![id_mapping(0, 100000, 65536)],
+        vec![id_mapping(1, 100000, 65536)]
+    )]
+    #[case::empty_root_range(
+        vec![id_mapping(0, 100000, 0)],
+        vec![id_mapping(0, 100000, 65536)]
+    )]
+    fn sandbox_user_namespace_must_map_root(
+        #[case] uids: Vec<LinuxIdMapping>,
+        #[case] gids: Vec<LinuxIdMapping>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let error = SandboxUserNamespace::create(
+            Command::new("cat"),
+            TEST_HOSTNAME,
+            &uids,
+            &gids,
+            &root.path().join("sysfs"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("must map UID and GID 0"),
+            "{:?}",
+            error
+        );
+    }
+
+    #[rstest]
+    #[case::read_only_sysfs("sysfs", &["nosuid", "noexec", "nodev", "ro"], true)]
+    #[case::writable_sysfs("sysfs", &["nosuid", "noexec", "nodev", "rw"], false)]
+    #[case::read_only_proc("proc", &["nosuid", "ro"], false)]
+    fn bind_sysfs_copy_replaces_read_only_sysfs(
+        #[case] typ: &str,
+        #[case] options: &[&str],
+        #[case] replaced: bool,
+    ) {
+        fn sys_mount(typ: &str, source: &Path, options: &[&str]) -> Mount {
+            MountBuilder::default()
+                .destination("/sys")
+                .typ(typ)
+                .source(source)
+                .options(options.iter().map(|o| o.to_string()).collect::<Vec<_>>())
+                .build()
+                .unwrap()
+        }
+        let copy = Path::new("/run/sysfs-copy");
+        let mut mounts = vec![sys_mount(typ, Path::new(typ), options)];
+        bind_sysfs_copy(&mut mounts, copy);
+        let expected = if replaced {
+            sys_mount("bind", copy, &SANDBOX_SYSFS_OPTIONS)
+        } else {
+            sys_mount(typ, Path::new(typ), options)
+        };
+        assert_eq!(mounts, [expected]);
     }
 }

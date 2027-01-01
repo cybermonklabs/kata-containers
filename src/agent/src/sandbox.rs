@@ -40,7 +40,9 @@ use tracing::instrument;
 
 use crate::linux_abi::*;
 use crate::mount::{get_mount_fs_type, TYPE_ROOTFS};
-use crate::namespace::{Namespace, PidNamespaceKeeper};
+use crate::namespace::{
+    requests_user_namespace, Namespace, PidNamespaceKeeper, SandboxUserNamespace,
+};
 use crate::netlink::Handle;
 use crate::network::Network;
 use crate::pci;
@@ -132,6 +134,7 @@ pub struct Sandbox {
     pub uevent_watchers: Vec<Option<UeventWatcher>>,
     pub shared_utsns: Namespace,
     pub shared_ipcns: Namespace,
+    pub user_namespace: Option<SandboxUserNamespace>,
     pub sandbox_pidns: Option<Namespace>,
     pidns_keeper: Option<PidNamespaceKeeper>,
     pub storages: HashMap<String, StorageState>,
@@ -168,6 +171,7 @@ impl Sandbox {
             uevent_watchers: Vec::new(),
             shared_utsns: Namespace::new(&logger),
             shared_ipcns: Namespace::new(&logger),
+            user_namespace: None,
             sandbox_pidns: None,
             pidns_keeper: None,
             storages: HashMap::new(),
@@ -287,6 +291,25 @@ impl Sandbox {
         Ok(true)
     }
 
+    /// Makes sure that a container that asks for a user namespace can join
+    /// the sandbox's, which the first such container creates.
+    #[instrument]
+    pub async fn ensure_user_namespace(&mut self, spec: &oci::Spec) -> Result<()> {
+        let Some(linux) = spec.linux().as_ref().filter(|l| requests_user_namespace(l)) else {
+            return Ok(());
+        };
+        let uids = linux.uid_mappings().as_deref().unwrap_or_default();
+        let gids = linux.gid_mappings().as_deref().unwrap_or_default();
+        if let Some(namespace) = &self.user_namespace {
+            return namespace.check_mappings(uids, gids);
+        }
+        let namespace = SandboxUserNamespace::start(&self.hostname, uids, gids)
+            .await
+            .context("create the sandbox user namespace")?;
+        self.user_namespace = Some(namespace);
+        Ok(())
+    }
+
     #[instrument]
     pub async fn ensure_shared_pidns(&mut self) -> Result<()> {
         // The task API supplies an infra container. Sandbox API does not, so
@@ -392,6 +415,14 @@ impl Sandbox {
                 warn!(self.logger, "failed to stop shared PID namespace keeper"; "error" => %error);
             }
             self.sandbox_pidns = None;
+        }
+        if let Some(mut namespace) = self.user_namespace.take() {
+            if let Err(error) = namespace.release() {
+                warn!(self.logger, "failed to release the sandbox user namespace"; "error" => %error);
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
         }
         result
     }
@@ -995,6 +1026,7 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            sandbox_user_namespace: false,
         }
     }
 

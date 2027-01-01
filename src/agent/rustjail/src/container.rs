@@ -84,6 +84,7 @@ const FIFO_FD: &str = "FIFO_FD";
 const HOME_ENV_KEY: &str = "HOME";
 const PIDNS_FD: &str = "PIDNS_FD";
 const PIDNS_ENABLED: &str = "PIDNS_ENABLED";
+const SANDBOX_USERNS: &str = "SANDBOX_USERNS";
 
 #[derive(Debug)]
 pub struct ContainerStatus {
@@ -351,6 +352,176 @@ pub fn init_child() {
     }
 }
 
+// The namespaces that a container process has still to create, and the open
+// namespaces that it has still to join.
+type NamespaceSetup = (CloneFlags, Vec<(CloneFlags, OwnedFd)>);
+
+fn open_namespaces(namespaces: &[LinuxNamespace], cfd_log: RawFd) -> Result<NamespaceSetup> {
+    let mut to_new = CloneFlags::empty();
+    let mut to_join = Vec::new();
+    for ns in namespaces {
+        let s = *NAMESPACES
+            .get(ns.typ().to_string().as_str())
+            .ok_or_else(|| anyhow!(InvalidNamespace))?;
+        match ns.path().as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            // skip the pidns since it has been done in parent process.
+            None if s == CloneFlags::CLONE_NEWPID => (),
+            None => to_new.set(s, true),
+            Some(path) => {
+                let fd = fcntl::open(path, OFlag::O_CLOEXEC, Mode::empty()).inspect_err(|e| {
+                    log_child!(
+                        cfd_log,
+                        "cannot open type: {} path: {}",
+                        &ns.typ().to_string(),
+                        path.display()
+                    );
+                    log_child!(cfd_log, "error is : {:?}", e)
+                })?;
+                if s != CloneFlags::CLONE_NEWPID {
+                    to_join.push((s, fd));
+                }
+            }
+        }
+    }
+    Ok((to_new, to_join))
+}
+
+// With `before_fork`, the caller forks the workload in the sandbox user
+// namespace afterwards. RLIMIT_NPROC counts each process of the user there,
+// and the process that forks is one of them. So before the fork, check the
+// requested limit and lift the limit, which needs privilege in the guest user
+// namespace, and set_nproc_limit() sets the requested limit after the fork.
+fn set_process_limits(p: &oci::Process, cfd_log: RawFd, before_fork: bool) -> Result<()> {
+    if let Some(oom_score_adj) = p.oom_score_adj() {
+        log_child!(cfd_log, "write oom score {}", oom_score_adj);
+        fs::write("/proc/self/oom_score_adj", oom_score_adj.to_string())?;
+    }
+    for rl in p.rlimits().as_deref().unwrap_or_default() {
+        let resource = Resource::from_str(&rl.typ().to_string())?;
+        let hard = Rlim::from_raw(rl.hard());
+        if before_fork && resource == Resource::NPROC {
+            if rl.soft() > rl.hard() {
+                return Err(anyhow!("invalid resource limit {:?}", rl));
+            }
+            log_child!(cfd_log, "lift resource limit for the fork: {:?}", rl);
+            setrlimit(resource, Rlim::INFINITY, Rlim::INFINITY)?;
+            continue;
+        }
+        log_child!(cfd_log, "set resource limit: {:?}", rl);
+        setrlimit(resource, Rlim::from_raw(rl.soft()), hard)?;
+    }
+    Ok(())
+}
+
+fn set_nproc_limit(p: &oci::Process, cfd_log: RawFd) -> Result<()> {
+    for rl in p.rlimits().as_deref().unwrap_or_default() {
+        if Resource::from_str(&rl.typ().to_string())? == Resource::NPROC {
+            log_child!(cfd_log, "set resource limit: {:?}", rl);
+            setrlimit(
+                Resource::NPROC,
+                Rlim::from_raw(rl.soft()),
+                Rlim::from_raw(rl.hard()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// The ID that `id` in a user namespace has in the parent user namespace.
+fn host_id(mappings: &[LinuxIdMapping], id: u32) -> Option<u32> {
+    mappings.iter().find_map(|m| {
+        let offset = id.checked_sub(m.container_id())?;
+        if offset < m.size() {
+            m.host_id().checked_add(offset)
+        } else {
+            None
+        }
+    })
+}
+
+fn is_network_sysctl(key: &str) -> bool {
+    key.starts_with("net.")
+}
+
+// A sandbox user namespace owns the IPC, UTS and PID namespaces of the
+// container, and the PID namespace has to belong to it for the container to
+// mount /proc. So enter it before the PID namespace is joined or created, and
+// first do what needs privilege in the guest user namespace. Returns what is
+// left to set up, and whether the network sysctls are set already.
+fn enter_sandbox_user_namespace(
+    spec: &oci::Spec,
+    process: &oci::Process,
+    init: bool,
+    cfd_log: RawFd,
+) -> Result<(NamespaceSetup, bool)> {
+    let linux = spec.linux().as_ref().ok_or_else(|| anyhow!(MissingLinux))?;
+    let container = spec
+        .process()
+        .as_ref()
+        .ok_or_else(|| anyhow!("didn't find process in Spec"))?;
+    let namespaces = get_namespaces(linux);
+    // Paths under /proc/<agent pid> cannot be opened from the user namespace.
+    let (to_new, mut to_join) = open_namespaces(&namespaces, cfd_log)?;
+    let Some(user) = to_join
+        .iter()
+        .position(|(s, _)| *s == CloneFlags::CLONE_NEWUSER)
+        .map(|index| to_join.remove(index).1)
+    else {
+        return Err(anyhow!("the sandbox user namespace has no path"));
+    };
+
+    set_process_limits(container, cfd_log, true)?;
+    let uid = process.user().uid();
+    let host_uid = host_id(linux.uid_mappings().as_deref().unwrap_or_default(), uid)
+        .ok_or_else(|| anyhow!("UID {uid} is not mapped in the sandbox user namespace"))?;
+    set_stdio_permissions(Uid::from_raw(host_uid))?;
+    // A container without a network namespace has the guest's, which the
+    // guest user namespace owns.
+    let network_sysctls = init
+        && to_new.contains(CloneFlags::CLONE_NEWNS)
+        && !namespaces
+            .iter()
+            .any(|ns| ns.typ() == oci::LinuxNamespaceType::Network);
+    if network_sysctls {
+        let mut sysctls = linux.sysctl().clone().unwrap_or_default();
+        sysctls.retain(|key, _| is_network_sysctl(key));
+        set_sysctls(&sysctls)?;
+    }
+
+    capctl::prctl::set_dumpable(false)
+        .map_err(|e| anyhow!(e).context("set process non-dumpable failed"))?;
+    log_child!(cfd_log, "join the sandbox user namespace");
+    sched::setns(&user, CloneFlags::CLONE_NEWUSER).context("join the sandbox user namespace")?;
+    setid(Uid::from_raw(0), Gid::from_raw(0))?;
+    for kind in [CloneFlags::CLONE_NEWIPC, CloneFlags::CLONE_NEWUTS] {
+        if let Some(index) = to_join.iter().position(|(s, _)| *s == kind) {
+            let (_, fd) = to_join.remove(index);
+            log_child!(cfd_log, "join namespace {:?}", kind);
+            sched::setns(&fd, kind).with_context(|| format!("join namespace {kind:?}"))?;
+        }
+    }
+    Ok(((to_new, to_join), network_sysctls))
+}
+
+fn receive_spec_and_process(
+    crfd: RawFd,
+    cwfd: RawFd,
+    cfd_log: RawFd,
+) -> Result<(oci::Spec, oci::Process)> {
+    let buf = read_sync(crfd)?;
+    let spec_str = std::str::from_utf8(&buf)?;
+    let spec: oci::Spec = serde_json::from_str(spec_str)?;
+    log_child!(cfd_log, "notify parent to send oci process");
+    write_sync(cwfd, SYNC_SUCCESS, "")?;
+
+    let buf = read_sync(crfd)?;
+    let process_str = std::str::from_utf8(&buf)?;
+    let oci_process: oci::Process = serde_json::from_str(process_str)?;
+    log_child!(cfd_log, "notify parent to send oci state");
+    write_sync(cwfd, SYNC_SUCCESS, "")?;
+    Ok((spec, oci_process))
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
@@ -360,6 +531,15 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let no_pivot = std::env::var(NO_PIVOT)?.eq(format!("{}", true).as_str());
     let crfd = std::env::var(CRFD_FD)?.parse::<i32>().unwrap();
     let cfd_log = std::env::var(CLOG_FD)?.parse::<i32>().unwrap();
+
+    let sandbox_userns = std::env::var(SANDBOX_USERNS).is_ok_and(|value| value == "true");
+    let early = if sandbox_userns {
+        let (spec, process) = receive_spec_and_process(crfd, cwfd, cfd_log)?;
+        let setup = enter_sandbox_user_namespace(&spec, &process, init, cfd_log)?;
+        Some((spec, process, setup))
+    } else {
+        None
+    };
 
     if std::env::var(PIDNS_ENABLED)?.eq(format!("{}", true).as_str()) {
         // get the pidns fd from parent, if parent had passed the pidns fd,
@@ -400,17 +580,13 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
     }
     log_child!(cfd_log, "child process start run");
-    let buf = read_sync(crfd)?;
-    let spec_str = std::str::from_utf8(&buf)?;
-    let spec: oci::Spec = serde_json::from_str(spec_str)?;
-    log_child!(cfd_log, "notify parent to send oci process");
-    write_sync(cwfd, SYNC_SUCCESS, "")?;
-
-    let buf = read_sync(crfd)?;
-    let process_str = std::str::from_utf8(&buf)?;
-    let oci_process: oci::Process = serde_json::from_str(process_str)?;
-    log_child!(cfd_log, "notify parent to send oci state");
-    write_sync(cwfd, SYNC_SUCCESS, "")?;
+    let (spec, oci_process, early) = match early {
+        Some((spec, process, setup)) => (spec, process, Some(setup)),
+        None => {
+            let (spec, process) = receive_spec_and_process(crfd, cwfd, cfd_log)?;
+            (spec, process, None)
+        }
+    };
 
     let buf = read_sync(crfd)?;
     let state_str = std::str::from_utf8(&buf)?;
@@ -436,62 +612,20 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let nses = get_namespaces(linux);
 
     let mut userns = false;
-    let mut to_new = CloneFlags::empty();
-    let mut to_join: Vec<(CloneFlags, OwnedFd)> = Vec::new();
-
-    for ns in &nses {
-        let ns_type = ns.typ().to_string();
-        let s = NAMESPACES.get(&ns_type.as_str());
-        if s.is_none() {
-            return Err(anyhow!(InvalidNamespace));
+    let ((to_new, to_join), network_sysctls_set) = match early {
+        Some(setup) => {
+            set_nproc_limit(p, cfd_log)?;
+            setup
         }
-        let s = s.unwrap();
-
-        if ns.path().as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
-            // skip the pidns since it has been done in parent process.
-            if *s != CloneFlags::CLONE_NEWPID {
-                to_new.set(*s, true);
-            }
-        } else {
-            let fd = fcntl::open(ns.path().as_ref().unwrap(), OFlag::O_CLOEXEC, Mode::empty())
-                .inspect_err(|e| {
-                    log_child!(
-                        cfd_log,
-                        "cannot open type: {} path: {}",
-                        &ns.typ().to_string(),
-                        ns.path().as_ref().unwrap().display()
-                    );
-                    log_child!(cfd_log, "error is : {:?}", e)
-                })?;
-
-            if *s != CloneFlags::CLONE_NEWPID {
-                to_join.push((*s, fd));
-            }
+        None => {
+            let setup = open_namespaces(&nses, cfd_log)?;
+            set_process_limits(p, cfd_log, false)?;
+            (setup, false)
         }
-    }
+    };
 
     if to_new.contains(CloneFlags::CLONE_NEWUSER) {
         userns = true;
-    }
-
-    if p.oom_score_adj().is_some() {
-        log_child!(cfd_log, "write oom score {}", p.oom_score_adj().unwrap());
-        fs::write(
-            "/proc/self/oom_score_adj",
-            p.oom_score_adj().unwrap().to_string().as_bytes(),
-        )?;
-    }
-
-    // set rlimit
-    let default_rlimits = Vec::new();
-    let process_rlimits = p.rlimits().as_ref().unwrap_or(&default_rlimits);
-    for rl in process_rlimits.iter() {
-        log_child!(cfd_log, "set resource limit: {:?}", rl);
-        setrlimit(
-            Resource::from_str(&rl.typ().to_string())?,
-            Rlim::from_raw(rl.soft()),
-            Rlim::from_raw(rl.hard()),
-        )?;
     }
 
     //
@@ -529,7 +663,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     }
 
     let mut mount_fd: Option<OwnedFd> = None;
-    let mut bind_device = false;
+    let mut bind_device = sandbox_userns;
     for (s, fd) in to_join {
         if s == CloneFlags::CLONE_NEWNS {
             mount_fd = Some(fd);
@@ -652,7 +786,11 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
 
         // setup sysctl
-        set_sysctls(&linux.sysctl().clone().unwrap_or_default())?;
+        let mut sysctls = linux.sysctl().clone().unwrap_or_default();
+        if network_sysctls_set {
+            sysctls.retain(|key, _| !is_network_sysctl(key));
+        }
+        set_sysctls(&sysctls)?;
         unistd::chdir("/")?;
     }
 
@@ -674,8 +812,9 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let gid = Gid::from_raw(guser.gid());
 
     // only change stdio devices owner when user
-    // isn't root.
-    if !uid.is_root() {
+    // isn't root. A container in a sandbox user
+    // namespace had them changed before it entered.
+    if !uid.is_root() && !sandbox_userns {
         set_stdio_permissions(uid)?;
     }
 
@@ -1173,6 +1312,8 @@ impl BaseContainer for LinuxContainer {
             let _ = unistd::close(fd);
         });
 
+        let sandbox_userns = self.config.sandbox_user_namespace;
+
         let exec_path = std::env::current_exe()?;
         let mut child = std::process::Command::new(exec_path);
 
@@ -1186,7 +1327,8 @@ impl BaseContainer for LinuxContainer {
             .env(CRFD_FD, format!("{}", crfd.as_fd().as_raw_fd()))
             .env(CWFD_FD, format!("{}", cwfd.as_fd().as_raw_fd()))
             .env(CLOG_FD, format!("{}", cfd_log.as_fd().as_raw_fd()))
-            .env(PIDNS_ENABLED, format!("{}", pidns.enabled));
+            .env(PIDNS_ENABLED, format!("{}", pidns.enabled))
+            .env(SANDBOX_USERNS, format!("{sandbox_userns}"));
 
         if p.init {
             child = child.env(FIFO_FD, format!("{fifofd}"));
@@ -1202,6 +1344,12 @@ impl BaseContainer for LinuxContainer {
         drop(crfd);
         drop(cwfd);
         drop(cfd_log);
+
+        // The child enters a sandbox user namespace before it forks the
+        // container process, and needs the spec for that.
+        if sandbox_userns {
+            send_spec_and_process(&logger, spec, &p, &mut pipe_w, &mut pipe_r).await?;
+        }
 
         // get container process's pid
         let pid_buf = read_async(&mut pipe_r).await?;
@@ -1236,6 +1384,7 @@ impl BaseContainer for LinuxContainer {
             &p,
             self.cgroup_manager.as_ref(),
             self.config.use_systemd_cgroup,
+            sandbox_userns,
             &st,
             &mut pipe_w,
             &mut pipe_r,
@@ -1584,6 +1733,29 @@ pub fn setup_child_logger(
     })
 }
 
+async fn send_spec_and_process(
+    logger: &Logger,
+    spec: &Spec,
+    p: &Process,
+    pipe_w: &mut PipeStream,
+    pipe_r: &mut PipeStream,
+) -> Result<()> {
+    info!(logger, "try to send spec from parent to child");
+    let spec_str = serde_json::to_string(spec)?;
+    write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
+
+    info!(logger, "wait child received oci spec");
+    read_async(pipe_r).await?;
+
+    info!(logger, "send oci process from parent to child");
+    let process_str = serde_json::to_string(&p.oci)?;
+    write_async(pipe_w, SYNC_DATA, process_str.as_str()).await?;
+
+    info!(logger, "wait child received oci process");
+    read_async(pipe_r).await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn join_namespaces(
     logger: &Logger,
@@ -1591,6 +1763,7 @@ async fn join_namespaces(
     p: &Process,
     cm: &(dyn Manager + Send + Sync),
     use_systemd_cgroup: bool,
+    spec_sent: bool,
     st: &OCIState,
     pipe_w: &mut PipeStream,
     pipe_r: &mut PipeStream,
@@ -1605,19 +1778,9 @@ async fn join_namespaces(
 
     let userns = is_userns_enabled(linux);
 
-    info!(logger, "try to send spec from parent to child");
-    let spec_str = serde_json::to_string(spec)?;
-    write_async(pipe_w, SYNC_DATA, spec_str.as_str()).await?;
-
-    info!(logger, "wait child received oci spec");
-    read_async(pipe_r).await?;
-
-    info!(logger, "send oci process from parent to child");
-    let process_str = serde_json::to_string(&p.oci)?;
-    write_async(pipe_w, SYNC_DATA, process_str.as_str()).await?;
-
-    info!(logger, "wait child received oci process");
-    read_async(pipe_r).await?;
+    if !spec_sent {
+        send_spec_and_process(&logger, spec, p, pipe_w, pipe_r).await?;
+    }
 
     info!(logger, "try to send state from parent to child");
     let state_str = serde_json::to_string(st)?;
@@ -1868,6 +2031,116 @@ mod tests {
     }
 
     #[test]
+    fn test_host_id() {
+        #[derive(Debug)]
+        struct TestData {
+            id: u32,
+            result: Option<u32>,
+        }
+
+        let ranges: [(u32, u32, u32); 2] = [(0, 100000, 1000), (1000, 300000, 10)];
+        let mappings: Vec<LinuxIdMapping> = ranges
+            .iter()
+            .map(|&(container_id, host_id, size)| {
+                oci::LinuxIdMappingBuilder::default()
+                    .container_id(container_id)
+                    .host_id(host_id)
+                    .size(size)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let tests = &[
+            TestData {
+                id: 0,
+                result: Some(100000),
+            },
+            TestData {
+                id: 999,
+                result: Some(100999),
+            },
+            TestData {
+                id: 1000,
+                result: Some(300000),
+            },
+            TestData {
+                id: 1009,
+                result: Some(300009),
+            },
+            TestData {
+                id: 1010,
+                result: None,
+            },
+        ];
+
+        for (i, d) in tests.iter().enumerate() {
+            assert_eq!(host_id(&mappings, d.id), d.result, "test[{}]: {:?}", i, d);
+        }
+        assert_eq!(host_id(&[], 0), None);
+    }
+
+    #[test]
+    fn test_nproc_limit_after_fork() {
+        use rlimit::getrlimit;
+        use std::os::unix::process::CommandExt;
+
+        skip_if_not_root!();
+        let nproc = |soft: u64, hard: u64| {
+            oci::ProcessBuilder::default()
+                .rlimits(vec![oci::PosixRlimitBuilder::default()
+                    .typ("RLIMIT_NPROC".parse::<oci::PosixRlimitType>().unwrap())
+                    .soft(soft)
+                    .hard(hard)
+                    .build()
+                    .unwrap()])
+                .build()
+                .unwrap()
+        };
+        // Only one process of the user can run with this limit.
+        let process = nproc(1, 1);
+        let invalid = nproc(2, 1);
+        let log_file = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let log = log_file.as_raw_fd();
+        let mut command = std::process::Command::new("true");
+        // SAFETY: the closure runs in the child of fork, which has a single
+        // thread, and exits there.
+        unsafe {
+            command.pre_exec(move || {
+                let result = (|| -> Result<()> {
+                    // An invalid limit fails before the process changes
+                    // anything in the guest.
+                    anyhow::ensure!(set_process_limits(&invalid, log, true).is_err());
+                    // The agent can pass a low limit on to the process.
+                    setrlimit(Resource::NPROC, Rlim::from_raw(1), Rlim::from_raw(1))?;
+                    set_process_limits(&process, log, true)?;
+                    // A user with no other process, and no capability that
+                    // lifts the limit, as in the sandbox user namespace.
+                    let (uid, gid) = (Uid::from_raw(54321), Gid::from_raw(54321));
+                    unistd::setresgid(gid, gid, gid)?;
+                    unistd::setresuid(uid, uid, uid)?;
+                    // This process counts against the limit too.
+                    match fork()? {
+                        ForkResult::Child => libc::_exit(0),
+                        ForkResult::Parent { child } => {
+                            nix::sys::wait::waitpid(child, None)?;
+                        }
+                    }
+                    set_nproc_limit(&process, log)?;
+                    anyhow::ensure!(
+                        getrlimit(Resource::NPROC)? == (Rlim::from_raw(1), Rlim::from_raw(1))
+                    );
+                    Ok(())
+                })();
+                libc::_exit(if result.is_ok() { 0 } else { 1 })
+            })
+        };
+        assert!(command.status().unwrap().success());
+    }
+
+    #[test]
     fn test_status_transtition() {
         let mut status = ContainerStatus::new();
         let status_table: [ContainerState; 4] = [
@@ -2064,6 +2337,7 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            sandbox_user_namespace: false,
         }
     }
 

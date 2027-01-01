@@ -674,6 +674,7 @@ mod tests {
             rootless_cgroup: false,
             spec: Some(spec),
             container_name: "container1".to_owned(),
+            sandbox_user_namespace: false,
         };
 
         validate(&config).unwrap_err();

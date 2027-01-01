@@ -147,6 +147,8 @@ enum SubCommand {
     Init {},
     #[clap(hide = true)]
     Pause {},
+    #[clap(hide = true)]
+    HoldNamespaces {},
 }
 
 #[instrument]
@@ -417,6 +419,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     if let Some(SubCommand::Pause {}) = args.subcmd {
         namespace::run_pidns_keeper()?;
+        return Ok(());
+    }
+
+    if let Some(SubCommand::HoldNamespaces {}) = args.subcmd {
+        namespace::run_namespace_holder()?;
         return Ok(());
     }
 

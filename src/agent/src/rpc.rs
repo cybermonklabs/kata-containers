@@ -81,7 +81,9 @@ use crate::device::{
 use crate::features::get_build_features;
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
-use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
+use crate::namespace::{
+    creates_namespace, requests_user_namespace, NSTYPEIPC, NSTYPEPID, NSTYPEUTS,
+};
 use crate::network::{
     copy_sandbox_files, remove_sandbox_files, setup_guest_dns, setup_guest_hostname,
 };
@@ -142,6 +144,7 @@ const ERR_CANNOT_GET_WRITER: &str = "Cannot get writer";
 const ERR_INVALID_BLOCK_SIZE: &str = "Invalid block size";
 const ERR_NO_LINUX_FIELD: &str = "Spec does not contain linux field";
 const ERR_NO_SANDBOX_PIDNS: &str = "Sandbox does not have sandbox_pidns";
+const ERR_NO_SANDBOX_USERNS: &str = "Sandbox does not have a user namespace";
 
 // IPTABLES_RESTORE_WAIT_SEC is the timeout value provided to iptables-restore --wait. Since we
 // don't expect other writers to iptables, we don't expect contention for grabbing the iptables
@@ -358,6 +361,8 @@ impl AgentService {
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
 
+        let sandbox_user_namespace = oci.linux().as_ref().is_some_and(requests_user_namespace);
+        s.ensure_user_namespace(&oci).await?;
         if use_sandbox_pidns {
             s.ensure_shared_pidns().await?;
         }
@@ -399,6 +404,7 @@ impl AgentService {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name,
+            sandbox_user_namespace,
         };
 
         let mut ctr: LinuxContainer = LinuxContainer::new(
@@ -2140,6 +2146,8 @@ pub async fn start(
 // path set by the spec, since we will always ignore it. Indeed, it makes no
 // sense to rely on the namespace path provided by the host since namespaces
 // are different inside the guest.
+// A container that asks for a new user namespace gets the sandbox user
+// namespace instead, with the IPC and UTS namespaces that belong to it.
 fn update_container_namespaces(
     sandbox: &Sandbox,
     spec: &mut Spec,
@@ -2150,8 +2158,31 @@ fn update_container_namespaces(
         .as_mut()
         .ok_or_else(|| anyhow!(ERR_NO_LINUX_FIELD))?;
 
+    let user_namespace = if requests_user_namespace(linux) {
+        let namespace = sandbox
+            .user_namespace
+            .as_ref()
+            .ok_or_else(|| anyhow!(ERR_NO_SANDBOX_USERNS))?;
+        Some(namespace)
+    } else {
+        None
+    };
+    let shares_guest_network = !creates_namespace(linux, oci::LinuxNamespaceType::Network);
+
     if let Some(namespaces) = linux.namespaces_mut() {
         for namespace in namespaces.iter_mut() {
+            if let Some(user_namespace) = user_namespace {
+                let path = match namespace.typ() {
+                    oci::LinuxNamespaceType::User => Some(user_namespace.user_path()),
+                    oci::LinuxNamespaceType::Ipc => Some(user_namespace.ipc_path()),
+                    oci::LinuxNamespaceType::Uts => Some(user_namespace.uts_path()),
+                    _ => None,
+                };
+                if let Some(path) = path {
+                    namespace.set_path(Some(PathBuf::from(path)));
+                    continue;
+                }
+            }
             if namespace.typ().to_string() == NSTYPEIPC {
                 namespace.set_path(if !sandbox.shared_ipcns.path.is_empty() {
                     Some(PathBuf::from(&sandbox.shared_ipcns.path))
@@ -2189,6 +2220,14 @@ fn update_container_namespaces(
         }
 
         namespaces.push(pid_ns);
+    }
+
+    // The guest user namespace owns the guest network namespace, so a
+    // container in the sandbox user namespace cannot mount sysfs for it.
+    if let Some(user_namespace) = user_namespace.filter(|_| shares_guest_network) {
+        if let Some(mounts) = spec.mounts_mut() {
+            user_namespace.replace_sysfs_mounts(mounts)?;
+        }
     }
 
     Ok(())
@@ -2884,6 +2923,7 @@ mod tests {
             rootless_euid: false,
             rootless_cgroup: false,
             container_name: "".to_string(),
+            sandbox_user_namespace: false,
         }
     }
 
@@ -3469,6 +3509,154 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_update_container_namespaces_with_user_namespace() {
+        skip_if_not_root!();
+
+        fn namespace(typ: LinuxNamespaceType, path: Option<&str>) -> LinuxNamespace {
+            let mut namespace = LinuxNamespaceBuilder::default().typ(typ).build().unwrap();
+            namespace.set_path(path.map(PathBuf::from));
+            namespace
+        }
+
+        #[derive(Debug)]
+        struct TestData {
+            namespaces: Vec<LinuxNamespace>,
+            expected_namespaces: Vec<LinuxNamespace>,
+            sysfs_replaced: bool,
+        }
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        sandbox.shared_ipcns.path = "sharedipc".to_string();
+        sandbox.shared_utsns.path = "shareduts".to_string();
+        let sysfs = root.path().join("sysfs");
+        let user_namespace = tokio::task::spawn_blocking(move || {
+            crate::namespace::SandboxUserNamespace::test_namespace(&sysfs)
+        })
+        .await
+        .unwrap();
+        let (user, ipc, uts) = (
+            user_namespace.user_path(),
+            user_namespace.ipc_path(),
+            user_namespace.uts_path(),
+        );
+        sandbox.user_namespace = Some(user_namespace);
+
+        let tests = &[
+            // Two containers with a user namespace share the sandbox's.
+            TestData {
+                namespaces: vec![
+                    namespace(LinuxNamespaceType::User, None),
+                    namespace(LinuxNamespaceType::Ipc, Some("ipcpath")),
+                    namespace(LinuxNamespaceType::Uts, None),
+                    namespace(LinuxNamespaceType::Mount, None),
+                ],
+                expected_namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some(&user)),
+                    namespace(LinuxNamespaceType::Ipc, Some(&ipc)),
+                    namespace(LinuxNamespaceType::Uts, Some(&uts)),
+                    namespace(LinuxNamespaceType::Mount, None),
+                    namespace(LinuxNamespaceType::Pid, None),
+                ],
+                sysfs_replaced: true,
+            },
+            TestData {
+                namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some("")),
+                    namespace(LinuxNamespaceType::Ipc, None),
+                    namespace(LinuxNamespaceType::Uts, None),
+                ],
+                expected_namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some(&user)),
+                    namespace(LinuxNamespaceType::Ipc, Some(&ipc)),
+                    namespace(LinuxNamespaceType::Uts, Some(&uts)),
+                    namespace(LinuxNamespaceType::Pid, None),
+                ],
+                sysfs_replaced: true,
+            },
+            // A container with a network namespace of its own can mount sysfs.
+            TestData {
+                namespaces: vec![
+                    namespace(LinuxNamespaceType::User, None),
+                    namespace(LinuxNamespaceType::Network, None),
+                ],
+                expected_namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some(&user)),
+                    namespace(LinuxNamespaceType::Network, None),
+                    namespace(LinuxNamespaceType::Pid, None),
+                ],
+                sysfs_replaced: false,
+            },
+            // A container without a user namespace keeps the guest's.
+            TestData {
+                namespaces: vec![
+                    namespace(LinuxNamespaceType::Ipc, None),
+                    namespace(LinuxNamespaceType::Uts, None),
+                ],
+                expected_namespaces: vec![
+                    namespace(LinuxNamespaceType::Ipc, Some("sharedipc")),
+                    namespace(LinuxNamespaceType::Uts, Some("shareduts")),
+                    namespace(LinuxNamespaceType::Pid, None),
+                ],
+                sysfs_replaced: false,
+            },
+            // A user namespace that the client gives is not the sandbox's.
+            TestData {
+                namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some("/proc/1/ns/user")),
+                    namespace(LinuxNamespaceType::Ipc, None),
+                ],
+                expected_namespaces: vec![
+                    namespace(LinuxNamespaceType::User, Some("/proc/1/ns/user")),
+                    namespace(LinuxNamespaceType::Ipc, Some("sharedipc")),
+                    namespace(LinuxNamespaceType::Pid, None),
+                ],
+                sysfs_replaced: false,
+            },
+        ];
+
+        for (i, d) in tests.iter().enumerate() {
+            let msg = format!("test[{i}]: {d:?}");
+            let sysfs = oci::MountBuilder::default()
+                .destination("/sys")
+                .typ("sysfs")
+                .source("sysfs")
+                .options(vec!["nosuid".to_string(), "ro".to_string()])
+                .build()
+                .unwrap();
+            let mut oci = Spec::default();
+            let mut linux = Linux::default();
+            linux.set_namespaces(Some(d.namespaces.clone()));
+            oci.set_linux(Some(linux));
+            oci.set_mounts(Some(vec![sysfs]));
+
+            update_container_namespaces(&sandbox, &mut oci, false).unwrap();
+
+            assert_eq!(
+                oci.linux().as_ref().unwrap().namespaces().as_ref().unwrap(),
+                &d.expected_namespaces,
+                "{msg}"
+            );
+            let typ = if d.sysfs_replaced { "bind" } else { "sysfs" };
+            assert_eq!(
+                oci.mounts().as_ref().unwrap()[0].typ().as_deref(),
+                Some(typ),
+                "{msg}"
+            );
+        }
+
+        // The sandbox creates its user namespace before it updates the spec.
+        sandbox.user_namespace = None;
+        let mut oci = Spec::default();
+        let mut linux = Linux::default();
+        linux.set_namespaces(Some(vec![namespace(LinuxNamespaceType::User, None)]));
+        oci.set_linux(Some(linux));
+        let error = update_container_namespaces(&sandbox, &mut oci, false).unwrap_err();
+        assert_eq!(error.to_string(), ERR_NO_SANDBOX_USERNS);
     }
 
     #[tokio::test]

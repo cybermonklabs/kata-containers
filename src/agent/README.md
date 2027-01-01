@@ -114,6 +114,25 @@ agent control tool, rather than the Kata runtime.
 For further details, see the
 [agent control tool documentation](../tools/agent-ctl/README.md#run-the-tool-and-the-agent-in-the-same-environment).
 
+## Containers with a user namespace
+
+A container can ask for a new user namespace, with UID and GID mappings, in
+its OCI specification. The agent gives all such containers of a sandbox one
+user namespace, which it creates with the mappings of the first of them. The
+other containers must have the same mappings. The mappings must map UID 0 and
+GID 0, because the container process starts as root in the user namespace.
+
+The guest user namespace owns the IPC and UTS namespaces that the sandbox
+containers share, and a process in another user namespace cannot join them.
+So the containers with a user namespace share IPC and UTS namespaces that the
+sandbox user namespace owns. They do not share these namespaces with the
+containers that have no user namespace.
+
+A container in the sandbox user namespace cannot mount `sysfs` for the guest
+network namespace. When such a container does not ask for a network namespace
+of its own, the agent replaces each of its read-only `sysfs` mounts with a
+read-only bind mount of the guest `sysfs`, without the mounts below it.
+
 ## Agent options
 
 The kata agent has the ability to configure agent options in guest kernel command line at runtime. Currently, the following agent options can be configured:
