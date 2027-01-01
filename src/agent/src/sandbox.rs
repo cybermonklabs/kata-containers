@@ -316,7 +316,14 @@ impl Sandbox {
         // its first shared-PID workload must not become the namespace owner:
         // that workload may be a short-lived init container.
         if self.sandbox_pidns.is_none() && self.containers.is_empty() {
-            let keeper = PidNamespaceKeeper::start()
+            // A container in the sandbox user namespace can only join a PID
+            // namespace that the sandbox user namespace owns. Containers
+            // without a user namespace can join that one too.
+            let user_namespace = self
+                .user_namespace
+                .as_ref()
+                .map(SandboxUserNamespace::user_path);
+            let keeper = PidNamespaceKeeper::start(user_namespace)
                 .await
                 .context("start shared PID namespace keeper")?;
             let mut namespace = Namespace::new(&self.logger).get_pid();

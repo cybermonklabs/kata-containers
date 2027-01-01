@@ -133,6 +133,14 @@ network namespace. When such a container does not ask for a network namespace
 of its own, the agent replaces each of its read-only `sysfs` mounts with a
 read-only bind mount of the guest `sysfs`, without the mounts below it.
 
+A container in the sandbox user namespace can join the shared PID namespace of
+the sandbox only when the sandbox user namespace owns that PID namespace. This
+is the case when the first container of the sandbox has a user namespace: the
+agent then creates the shared PID namespace in the sandbox user namespace, and
+containers with and without a user namespace can share it. When the first
+container has no user namespace, a later container with a user namespace
+cannot share the PID namespace of the sandbox.
+
 ## Agent options
 
 The kata agent has the ability to configure agent options in guest kernel command line at runtime. Currently, the following agent options can be configured:

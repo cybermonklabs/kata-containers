@@ -5,14 +5,16 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use nix::mount::{mount, umount2, MntFlags, MsFlags};
-use nix::sched::{unshare, CloneFlags};
-use nix::unistd::{getpid, gettid, sethostname};
+use nix::sched::{setns, unshare, CloneFlags};
+use nix::sys::signal::{kill, Signal};
+use nix::sys::wait::waitpid;
+use nix::unistd::{getpid, gettid, sethostname, Pid};
 use oci_spec::runtime::{Linux, LinuxIdMapping, LinuxNamespaceType, Mount};
 use slog::Logger;
 use std::fmt;
 use std::fs;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -26,9 +28,10 @@ const PERSISTENT_NS_DIR: &str = "/var/run/sandbox-ns";
 pub const NSTYPEIPC: &str = "ipc";
 pub const NSTYPEUTS: &str = "uts";
 pub const NSTYPEPID: &str = "pid";
-const PIDNS_KEEPER_READY: u8 = 1;
 const PIDNS_KEEPER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const PIDNS_KEEPER_ROOT: &str = "/run/kata-containers/sandbox/pidns-keeper";
+// The keeper only waits for signals and reaps children.
+const PIDNS_KEEPER_STACK_SIZE: usize = 64 * 1024;
 const SANDBOX_SYSFS: &str = "/run/kata-containers/sandbox/sysfs";
 // A mount namespace that a user namespace owns locks these flags on the
 // mounts that it gets from the guest, so a bind of the copy must keep them.
@@ -39,104 +42,78 @@ const SANDBOX_SYSFS_OPTIONS: [&str; 5] = ["bind", "ro", "nosuid", "nodev", "noex
 /// keeps a PID 1 of its own there.
 #[derive(Debug)]
 pub struct PidNamespaceKeeper {
-    child: Child,
+    pid: Pid,
     pidfd: OwnedFd,
     namespace: File,
     stopped: bool,
 }
 
 impl PidNamespaceKeeper {
-    pub async fn start() -> Result<Self> {
+    /// Starts the keeper in a new PID namespace. `user_namespace` is the path
+    /// of a user namespace to own that PID namespace, so that processes in
+    /// the user namespace can join it.
+    pub async fn start(user_namespace: Option<String>) -> Result<Self> {
         let mut command = Command::new("/proc/self/exe");
         command.arg("pause");
+        if let Some(path) = user_namespace {
+            command.arg("--user-namespace").arg(path);
+        }
         tokio::task::spawn_blocking(move || Self::spawn(command))
             .await
             .context("PID namespace keeper startup task")?
     }
 
-    fn spawn(mut command: Command) -> Result<Self> {
-        // CLONE_NEWPID applies to future children of the calling thread. Do
-        // this on a disposable thread so the agent's other children retain
-        // their normal namespace, and let Command perform the fork/exec.
-        let (child, pidfd, namespace) = std::thread::spawn(move || -> Result<_> {
-            unshare(CloneFlags::CLONE_NEWPID)?;
-            // Keep the SIGCHLD reaper from releasing the PID before both
-            // handles are open, including when the child exits immediately.
-            let _reaper = rustjail::container::WAIT_PID_LOCKER.blocking_lock();
-            let mut child = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let handles = (|| -> Result<_> {
-                // SAFETY: pidfd_open takes a PID and flags, with no pointers.
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                // SAFETY: the successful syscall returned a new owned fd.
-                let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                let namespace = File::open(format!("/proc/{}/ns/pid", child.id()))?;
-                Ok((pidfd, namespace))
-            })();
-            match handles {
-                Ok((pidfd, namespace)) => Ok((child, pidfd, namespace)),
-                Err(error) => {
-                    // The reaper is excluded and no workloads have joined yet.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    Err(error)
-                }
+    /// Runs `launcher`, which starts the keeper as a child of this process
+    /// and writes the keeper's PID, as launch_pidns_keeper() does.
+    fn spawn(mut launcher: Command) -> Result<Self> {
+        // Keep the SIGCHLD reaper from reaping the launcher, and from
+        // releasing the keeper's PID before both handles are open, including
+        // when the keeper exits immediately.
+        let _reaper = rustjail::container::WAIT_PID_LOCKER.blocking_lock();
+        // The keeper gets the read end as its stdin, and starts only when it
+        // reads a byte there. This process writes it once it holds the
+        // keeper's handles. A keeper that this process does not get, for
+        // example because the launcher timed out, exits when the pipe closes.
+        let (keeper_stdin, mut keeper_start) =
+            std::io::pipe().context("create the PID namespace keeper pipe")?;
+        let mut child = launcher
+            .stdin(keeper_stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start the PID namespace keeper launcher")?;
+        // Keep no copy of the read end, so that the write below fails if the
+        // keeper has exited.
+        drop(launcher);
+        let reported = read_keeper_pid(&mut child);
+        if reported.is_err() {
+            let _ = child.kill();
+        }
+        // The launcher exits by itself once it has written the PID.
+        let _ = child.wait();
+        let pid = reported.context("PID namespace keeper startup")?;
+        let handles = (|| -> Result<_> {
+            let pidfd = pidfd_open(pid)?;
+            let namespace = File::open(format!("/proc/{pid}/ns/pid"))?;
+            keeper_start
+                .write_all(&[0])
+                .context("start the PID namespace keeper")?;
+            Ok((pidfd, namespace))
+        })();
+        match handles {
+            Ok((pidfd, namespace)) => Ok(Self {
+                pid,
+                pidfd,
+                namespace,
+                stopped: false,
+            }),
+            Err(error) => {
+                // The keeper is our child, the reaper is excluded and no
+                // workloads have joined yet.
+                let _ = kill(pid, Signal::SIGKILL);
+                let _ = waitpid(pid, None);
+                Err(error)
             }
-        })
-        .join()
-        .map_err(|_| anyhow!("PID namespace keeper thread panicked"))??;
-        let mut keeper = Self {
-            child,
-            pidfd,
-            namespace,
-            stopped: false,
-        };
-        keeper
-            .wait_for_ready()
-            .context("PID namespace keeper startup")?;
-        Ok(keeper)
-    }
-
-    fn wait_for_ready(&mut self) -> Result<()> {
-        let mut output = self
-            .child
-            .stdout
-            .take()
-            .context("missing keeper ready pipe")?;
-        let started = Instant::now();
-        loop {
-            let remaining = PIDNS_KEEPER_START_TIMEOUT.saturating_sub(started.elapsed());
-            let mut descriptor = libc::pollfd {
-                fd: output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // output owns this descriptor and remains alive until poll returns.
-            let result = unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis() as i32) };
-            if result == 0 {
-                bail!("timed out waiting for PID namespace keeper readiness");
-            }
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            let mut ready = [0];
-            output
-                .read_exact(&mut ready)
-                .context("keeper exited before becoming ready")?;
-            if ready[0] != PIDNS_KEEPER_READY {
-                bail!("invalid PID namespace keeper readiness message");
-            }
-            return Ok(());
         }
     }
 
@@ -164,7 +141,8 @@ impl PidNamespaceKeeper {
         if result < 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error.into());
+                return Err(error)
+                    .with_context(|| format!("kill PID namespace keeper {}", self.pid));
             }
         }
         self.stopped = true;
@@ -180,12 +158,23 @@ impl Drop for PidNamespaceKeeper {
     }
 }
 
-// Workloads see the keeper as PID 1, and it starts out as the agent: with the
-// guest's root directory and every capability. Unlike a pause container it
-// would let a workload reach the guest through /proc/1/root, or by attaching
-// to it with CAP_SYS_PTRACE and running code as the keeper. So leave it with
-// an empty root, no capabilities to get back out, and no readable memory.
-fn confine_pidns_keeper(root: &Path) -> Result<()> {
+fn pidfd_open(pid: Pid) -> std::io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a PID and flags, with no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall returned a new owned fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+// Workloads see the keeper as PID 1, and its launcher starts out as the agent:
+// with the guest's root directory and every capability. Unlike a pause
+// container the keeper would let a workload reach the guest through
+// /proc/1/root, or by attaching to it with CAP_SYS_PTRACE and running code as
+// the keeper. So leave it with an empty root, no capabilities to get back out,
+// and no readable memory.
+fn confine_pidns_keeper_mounts(root: &Path) -> Result<()> {
     fs::create_dir_all(root).context("create the PID namespace keeper root")?;
     unshare(CloneFlags::CLONE_NEWNS).context("unshare the PID namespace keeper mounts")?;
     mount(
@@ -224,7 +213,10 @@ fn confine_pidns_keeper(root: &Path) -> Result<()> {
     }
     nix::unistd::chroot(".").context("chroot the PID namespace keeper")?;
     nix::unistd::chdir("/").context("enter the PID namespace keeper root")?;
+    Ok(())
+}
 
+fn drop_pidns_keeper_privileges() -> Result<()> {
     capctl::prctl::set_no_new_privs()
         .map_err(|e| anyhow!("set no new privileges for the PID namespace keeper: {e}"))?;
     capctl::ambient::clear()
@@ -265,18 +257,126 @@ fn inherited_mount_points(mountinfo: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn run_pidns_keeper() -> Result<()> {
-    if getpid().as_raw() != 1 {
-        bail!("PID namespace keeper must run as PID 1");
-    }
+/// The `pause` subcommand. It starts the keeper and writes the keeper's PID
+/// for the agent, as launch_pidns_keeper() describes.
+pub fn run_pidns_keeper(user_namespace: Option<&Path>) -> Result<()> {
+    // Open it before the confinement removes /proc.
+    let user_namespace = user_namespace
+        .map(File::open)
+        .transpose()
+        .context("open the user namespace for the PID namespace keeper")?;
+    launch_pidns_keeper(Path::new(PIDNS_KEEPER_ROOT), user_namespace.as_ref())
+}
+
+/// Starts the keeper as PID 1 of a new PID namespace, which `user_namespace`
+/// owns if it is given, and writes the keeper's PID to stdout. This process
+/// must have a single thread, as a process with more threads cannot join a
+/// user namespace. CLONE_PARENT makes the keeper a child of the agent, which
+/// started this process. The keeper starts when it reads a byte on the stdin
+/// that it gets from this process, and exits when stdin closes without one.
+///
+/// The first process in a PID namespace must come from a process that
+/// unshared the namespace. Until that first process exists, Linux before 7.1
+/// does not let other processes open the namespace, and so join it. So this
+/// process confines itself, joins the user namespace, unshares the PID
+/// namespace and forks the keeper, which gets the confinement, the
+/// credentials and the signal mask. The keeper does not run a new program,
+/// so the guest user namespace stays the owner of its memory, and the keeper
+/// is not dumpable: a process in `user_namespace` cannot trace the keeper or
+/// read its memory, files and root without privilege in the guest user
+/// namespace.
+fn launch_pidns_keeper(root: &Path, user_namespace: Option<&File>) -> Result<()> {
     let signals = pidns_keeper_signals()?;
-    confine_pidns_keeper(Path::new(PIDNS_KEEPER_ROOT))?;
-    nix::unistd::write(std::io::stdout(), &[PIDNS_KEEPER_READY])?;
-    reap_pidns_keeper(signals)
+    // Do this first, with the privilege of the guest user namespace: it then
+    // owns the keeper's mount namespace, and the inherited mounts can go.
+    confine_pidns_keeper_mounts(root)?;
+    if let Some(user_namespace) = user_namespace {
+        // This gives every capability in the user namespace, which then owns
+        // the PID namespace that is unshared next.
+        setns(user_namespace, CloneFlags::CLONE_NEWUSER)
+            .context("join the user namespace of the PID namespace keeper")?;
+    }
+    unshare(CloneFlags::CLONE_NEWPID).context("unshare the PID namespace of the keeper")?;
+    drop_pidns_keeper_privileges()?;
+    let keeper: nix::sched::CloneCb = Box::new(move || {
+        // The keeper needs no files but stdin, and must not keep the pipes of
+        // the process that started the launcher open.
+        // SAFETY: close_range takes integers, with no pointers.
+        unsafe { libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) };
+        // SAFETY: stdin stays open until it is closed below.
+        let stdin = unsafe { std::os::fd::BorrowedFd::borrow_raw(libc::STDIN_FILENO) };
+        let mut start = [0];
+        let started = loop {
+            match nix::unistd::read(stdin, &mut start) {
+                Err(nix::errno::Errno::EINTR) => continue,
+                result => break result == Ok(1),
+            }
+        };
+        let _ = nix::unistd::close(libc::STDIN_FILENO);
+        if started {
+            let _ = reap_pidns_keeper(signals);
+        }
+        1
+    });
+    let mut stack = vec![0; PIDNS_KEEPER_STACK_SIZE];
+    // SAFETY: this process has a single thread, so the child holds no lock
+    // that another thread took. The keeper only makes system calls, which do
+    // not overflow its stack.
+    let keeper = unsafe {
+        nix::sched::clone(
+            keeper,
+            &mut stack,
+            // The agent reaps the keeper, and stops it with its pidfd.
+            CloneFlags::CLONE_PARENT,
+            Some(libc::SIGCHLD),
+        )
+    }
+    .context("start the PID namespace keeper")?;
+    if let Err(error) = nix::unistd::write(std::io::stdout(), &keeper.as_raw().to_ne_bytes()) {
+        // The agent cannot stop a keeper that it does not know.
+        let _ = kill(keeper, Signal::SIGKILL);
+        return Err(error).context("write the PID of the PID namespace keeper");
+    }
+    Ok(())
+}
+
+/// Reads the keeper's PID from the launcher, waiting at most until the
+/// startup timeout.
+fn read_keeper_pid(launcher: &mut Child) -> Result<Pid> {
+    let mut output = launcher
+        .stdout
+        .take()
+        .context("missing keeper launcher pipe")?;
+    let started = Instant::now();
+    loop {
+        let remaining = PIDNS_KEEPER_START_TIMEOUT.saturating_sub(started.elapsed());
+        let mut descriptor = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // output owns this descriptor and remains alive until poll returns.
+        let result = unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis() as i32) };
+        if result == 0 {
+            bail!("timed out waiting for the PID namespace keeper");
+        }
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        let mut pid = [0; std::mem::size_of::<libc::pid_t>()];
+        output
+            .read_exact(&mut pid)
+            .context("keeper launcher exited before starting the keeper")?;
+        return Ok(Pid::from_raw(libc::pid_t::from_ne_bytes(pid)));
+    }
 }
 
 fn pidns_keeper_signals() -> Result<nix::sys::signal::SigSet> {
-    use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
+    use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow};
     let mut signals = SigSet::empty();
     // Blocked SIGCHLD remains pending for sigwait even without a handler.
     // Leave TERM/INT at their defaults so namespace PID 1 ignores them.
@@ -285,15 +385,16 @@ fn pidns_keeper_signals() -> Result<nix::sys::signal::SigSet> {
     Ok(signals)
 }
 
-fn reap_pidns_keeper(signals: nix::sys::signal::SigSet) -> Result<()> {
-    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+// Returns only on an error.
+fn reap_pidns_keeper(signals: nix::sys::signal::SigSet) -> nix::Result<()> {
+    use nix::sys::wait::{WaitPidFlag, WaitStatus};
     loop {
         loop {
             match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::ECHILD) => break,
                 Ok(_) => (),
                 Err(nix::errno::Errno::EINTR) => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
         signals.wait()?;
@@ -748,14 +849,16 @@ impl fmt::Debug for NamespaceType {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_sysfs_copy, confine_pidns_keeper, Namespace, NamespaceType, PidNamespaceKeeper,
-        SandboxUserNamespace, SANDBOX_SYSFS_OPTIONS,
+        bind_sysfs_copy, Namespace, NamespaceType, PidNamespaceKeeper, SandboxUserNamespace,
+        SANDBOX_SYSFS_OPTIONS,
     };
     use crate::mount::remove_mounts;
     use nix::sched::CloneFlags;
+    use nix::sys::wait::waitpid;
     use oci_spec::runtime::{LinuxIdMapping, LinuxIdMappingBuilder, Mount, MountBuilder};
     use rstest::rstest;
     use std::fs::File;
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -835,83 +938,70 @@ mod tests {
         .unwrap()
     }
 
+    // Starts a keeper as `kata-agent pause` does, from the child of fork in
+    // place of a new agent process. Both have a single thread.
+    fn test_keeper_in(user_namespace: Option<&SandboxUserNamespace>) -> PidNamespaceKeeper {
+        let root = tempfile::tempdir().unwrap();
+        let keeper_root = root.path().join("keeper");
+        let user_namespace =
+            user_namespace.map(|namespace| File::open(namespace.user_path()).unwrap());
+        let mut launcher = Command::new("true");
+        // SAFETY: the closure runs in the child of fork, where the C library
+        // keeps memory allocation usable, and exits there.
+        unsafe {
+            launcher.pre_exec(move || {
+                let launched = super::launch_pidns_keeper(&keeper_root, user_namespace.as_ref());
+                libc::_exit(if launched.is_ok() { 0 } else { 1 })
+            })
+        };
+        // The agent does not start the keeper from an async task either.
+        std::thread::spawn(move || PidNamespaceKeeper::spawn(launcher))
+            .join()
+            .unwrap()
+            .unwrap()
+    }
+
     fn test_keeper() -> PidNamespaceKeeper {
-        let mut command = std::process::Command::new("sh");
-        command.args(["-c", "printf '\\001'; exec sleep 60"]);
-        PidNamespaceKeeper::spawn(command).unwrap()
+        test_keeper_in(None)
     }
 
     impl PidNamespaceKeeper {
         pub(crate) fn test_keeper_with_pid() -> (Self, nix::unistd::Pid) {
             let keeper = test_keeper();
-            let pid = nix::unistd::Pid::from_raw(keeper.child.id() as i32);
+            let pid = keeper.pid;
             (keeper, pid)
+        }
+
+        // The pidfd becomes readable when the keeper exits. Give a signal
+        // that stops the keeper time to do so.
+        fn is_running(&self) -> bool {
+            let mut descriptor = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: descriptor is a valid pollfd that outlives the call.
+            unsafe { libc::poll(&mut descriptor, 1, 200) == 0 }
+        }
+
+        fn stop_and_reap(&mut self) {
+            self.stop().unwrap();
+            waitpid(self.pid, None).unwrap();
         }
     }
 
-    const KEEPER_ROOT_ENV: &str = "KATA_TEST_PIDNS_KEEPER_ROOT";
-
-    // Only does something when pidns_keeper_is_confined() runs it in a
-    // process of its own, which it can then inspect from outside.
-    #[test]
-    #[ignore]
-    fn confined_pidns_keeper_process() {
-        let Ok(root) = std::env::var(KEEPER_ROOT_ENV) else {
-            return;
-        };
-        let signals = super::pidns_keeper_signals().unwrap();
-        confine_pidns_keeper(std::path::Path::new(&root)).unwrap();
-        println!("keeper-tid={}", nix::unistd::gettid());
-        super::reap_pidns_keeper(signals).unwrap();
-    }
-
-    fn confined_keeper(new_pidns: bool) -> (std::process::Child, String, tempfile::TempDir) {
-        use std::io::BufRead;
-
-        let root = tempfile::tempdir().unwrap();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "namespace::tests::confined_pidns_keeper_process",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(KEEPER_ROOT_ENV, root.path())
-            .stdout(std::process::Stdio::piped());
-        let mut child = std::thread::spawn(move || {
-            if new_pidns {
-                nix::sched::unshare(CloneFlags::CLONE_NEWPID).unwrap();
-            }
-            command.spawn().unwrap()
-        })
-        .join()
-        .unwrap();
-        let tid = std::io::BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| {
-                line.split_once("keeper-tid=")
-                    .map(|(_, tid)| tid.to_string())
-            })
-            .expect("the keeper process should report that it is confined");
-        (child, tid, root)
-    }
-
-    #[test]
-    fn pidns_keeper_is_confined() {
+    #[rstest]
+    #[case::guest_user_namespace(false)]
+    #[case::sandbox_user_namespace(true)]
+    fn pidns_keeper_is_confined(#[case] sandbox: bool) {
         use std::os::unix::fs::MetadataExt;
 
         skip_if_not_root!();
-        let (child, tid, _root) = confined_keeper(false);
-        let child = scopeguard::guard(child, |mut child| {
-            let _ = child.kill();
-            let _ = child.wait();
-        });
-        let pid = child.id();
-        // unshare also separates this thread's filesystem state from the
-        // test harness, so inspect the thread that performed confinement.
-        let task = format!("/proc/{pid}/task/{tid}");
+        let dir = tempfile::tempdir().unwrap();
+        let namespace =
+            sandbox.then(|| SandboxUserNamespace::test_namespace(&dir.path().join("sysfs")));
+        let mut keeper = test_keeper_in(namespace.as_ref());
+        let task = format!("/proc/{}", keeper.pid);
         let root = format!("{task}/root");
         let identity = |path: &str| {
             let metadata = std::fs::metadata(path).unwrap();
@@ -936,9 +1026,8 @@ mod tests {
             std::fs::read_link(format!("{task}/ns/mnt")).unwrap(),
             std::fs::read_link("/proc/self/ns/mnt").unwrap()
         );
-        // Capabilities are per thread, and the test harness runs the test in
-        // one of its own.
-        let status = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).unwrap();
+        // The keeper has a single thread.
+        let status = std::fs::read_to_string(format!("{task}/status")).unwrap();
         let field = |name: &str| {
             status
                 .lines()
@@ -950,6 +1039,34 @@ mod tests {
             assert_eq!(u64::from_str_radix(&field(set), 16).unwrap(), 0, "{set}");
         }
         assert_eq!(field("NoNewPrivs:"), "1");
+        keeper.stop_and_reap();
+    }
+
+    #[rstest]
+    #[case::guest_user_namespace(false)]
+    #[case::sandbox_user_namespace(true)]
+    fn shared_pidns_keeper_is_pid_1(#[case] sandbox: bool) {
+        skip_if_not_root!();
+        let dir = tempfile::tempdir().unwrap();
+        let namespace =
+            sandbox.then(|| SandboxUserNamespace::test_namespace(&dir.path().join("sysfs")));
+        let mut keeper = test_keeper_in(namespace.as_ref());
+        // Containers that share the PID namespace get this path.
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{}/ns/pid", keeper.pid)).unwrap(),
+            std::fs::read_link(keeper.path()).unwrap()
+        );
+        // NSpid has the PID of the keeper in each of its PID namespaces, with
+        // its own namespace last.
+        let status = std::fs::read_to_string(format!("/proc/{}/status", keeper.pid)).unwrap();
+        let nspid: Vec<_> = status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(nspid, [keeper.pid.to_string().as_str(), "1"]);
+        keeper.stop_and_reap();
     }
 
     #[test]
@@ -981,12 +1098,8 @@ mod tests {
         let marker = volume.path().join("marker");
         File::create(&marker).unwrap();
 
-        let (child, tid, _root) = confined_keeper(false);
-        let child = scopeguard::guard(child, |mut child| {
-            let _ = child.kill();
-            let _ = child.wait();
-        });
-        let namespace = File::open(format!("/proc/{}/task/{tid}/ns/mnt", child.id())).unwrap();
+        let mut keeper = test_keeper();
+        let namespace = File::open(format!("/proc/{}/ns/mnt", keeper.pid)).unwrap();
         let pinned = std::thread::spawn(move || {
             // A mount namespace cannot be joined while sharing filesystem
             // state with the other test threads.
@@ -997,19 +1110,15 @@ mod tests {
         .join()
         .unwrap();
         assert!(!pinned, "the keeper still holds a mount it inherited");
+        keeper.stop_and_reap();
     }
 
     #[test]
     fn shared_pidns_ignores_workload_termination_signals() {
         skip_if_not_root!();
-        let (child, _tid, _root) = confined_keeper(true);
-        let mut child = scopeguard::guard(child, |mut child| {
-            let _ = child.kill();
-            let _ = child.wait();
-        });
-        let path = format!("/proc/{}/ns/pid", child.id());
+        let mut keeper = test_keeper();
         for _ in 0..2 {
-            let namespace = File::open(&path).unwrap();
+            let namespace = File::open(keeper.path()).unwrap();
             let status = std::thread::spawn(move || {
                 nix::sched::setns(namespace, CloneFlags::CLONE_NEWPID).unwrap();
                 capctl::prctl::set_no_new_privs().unwrap();
@@ -1022,8 +1131,9 @@ mod tests {
             .join()
             .unwrap();
             assert!(status.success());
-            assert!(child.try_wait().unwrap().is_none());
+            assert!(keeper.is_running());
         }
+        keeper.stop_and_reap();
     }
 
     #[test]
@@ -1033,15 +1143,56 @@ mod tests {
     }
 
     #[test]
+    fn shared_pidns_keeper_exits_when_startup_fails() {
+        use nix::sys::signal::{kill, Signal};
+        use std::io::Read;
+
+        skip_if_not_root!();
+        let root = tempfile::tempdir().unwrap();
+        let keeper_root = root.path().join("keeper");
+        // The launcher gives the keeper's PID to the test in place of
+        // spawn(), as if it had been stopped before it could write it.
+        let (mut report, reported) = std::io::pipe().unwrap();
+        let mut launcher = Command::new("true");
+        // SAFETY: as in test_keeper_in().
+        unsafe {
+            launcher.pre_exec(move || {
+                // spawn() reads the end of its pipe only once the keeper exists.
+                let _stdout = libc::dup(libc::STDOUT_FILENO);
+                libc::dup2(reported.as_raw_fd(), libc::STDOUT_FILENO);
+                let launched = super::launch_pidns_keeper(&keeper_root, None);
+                libc::_exit(if launched.is_ok() { 0 } else { 1 })
+            })
+        };
+        let started = std::thread::spawn(move || PidNamespaceKeeper::spawn(launcher))
+            .join()
+            .unwrap();
+        assert!(started.is_err());
+        let mut pid = [0; std::mem::size_of::<libc::pid_t>()];
+        report.read_exact(&mut pid).unwrap();
+        let pid = nix::unistd::Pid::from_raw(libc::pid_t::from_ne_bytes(pid));
+        let pidfd = super::pidfd_open(pid).unwrap();
+        let mut descriptor = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: descriptor is a valid pollfd that outlives the call.
+        let exited = unsafe { libc::poll(&mut descriptor, 1, 5000) } == 1;
+        let _ = kill(pid, Signal::SIGKILL);
+        waitpid(pid, None).unwrap();
+        assert!(exited, "the keeper outlived the failed startup");
+    }
+
+    #[test]
     fn shared_pidns_cleanup_tolerates_signal_reaper() {
         skip_if_not_root!();
         let mut keeper = test_keeper();
         let path = keeper.path();
         let namespace = std::fs::read_link(&path).unwrap();
-        let pid = nix::unistd::Pid::from_raw(keeper.child.id() as i32);
-        // Model the agent SIGCHLD handler reaping a child before Child::wait.
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
-        nix::sys::wait::waitpid(pid, None).unwrap();
+        // Model the agent SIGCHLD handler reaping the keeper before stop.
+        nix::sys::signal::kill(keeper.pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        waitpid(keeper.pid, None).unwrap();
         assert_eq!(std::fs::read_link(&path).unwrap(), namespace);
         keeper.stop().unwrap();
     }
@@ -1063,8 +1214,7 @@ mod tests {
                 expected.to_str().unwrap()
             );
         }
-        keeper.stop().unwrap();
-        keeper.child.wait().unwrap();
+        keeper.stop_and_reap();
         drop(keeper);
         assert!(!std::path::Path::new(&path).exists());
     }
@@ -1078,10 +1228,8 @@ mod tests {
             std::fs::read_link(first.path()).unwrap(),
             std::fs::read_link(second.path()).unwrap()
         );
-        first.stop().unwrap();
-        second.stop().unwrap();
-        first.child.wait().unwrap();
-        second.child.wait().unwrap();
+        first.stop_and_reap();
+        second.stop_and_reap();
     }
 
     #[test]
@@ -1116,7 +1264,82 @@ mod tests {
             reaper.join().unwrap(),
             "stop waited for the workload reaper"
         );
-        keeper.child.wait().unwrap();
+        waitpid(keeper.pid, None).unwrap();
+    }
+
+    #[test]
+    fn shared_pidns_joinable_from_sandbox_user_namespace() {
+        skip_if_not_root!();
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = SandboxUserNamespace::test_namespace(&dir.path().join("sysfs"));
+        let mut keeper = test_keeper_in(Some(&namespace));
+        let path = keeper.path();
+        let expected = std::fs::read_link(&path).unwrap();
+        // rustjail joins the PID namespace after the user namespace.
+        let output = run_in_user_namespace(
+            &namespace.user_path(),
+            &[(CloneFlags::CLONE_NEWPID, path.clone())],
+            &["readlink", "/proc/self/ns/pid_for_children"],
+        )
+        .unwrap_or_else(|e| panic!("join the shared PID namespace: {}", e));
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            expected.to_str().unwrap()
+        );
+        // A container without a user namespace can join it too.
+        let output = process_in_namespace(&path);
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            expected.to_str().unwrap()
+        );
+        keeper.stop_and_reap();
+    }
+
+    #[test]
+    fn shared_pidns_keeper_resists_sandbox_user_namespace_root() {
+        skip_if_not_root!();
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = SandboxUserNamespace::test_namespace(&dir.path().join("sysfs"));
+        let mut keeper = test_keeper_in(Some(&namespace));
+        let root = format!("/proc/{}/root/", keeper.pid);
+        // Privilege in the guest user namespace can look inside the keeper.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        // Root in the sandbox user namespace has every capability there,
+        // CAP_KILL and CAP_SYS_PTRACE too. The inner shell runs in the shared
+        // PID namespace, where the keeper is PID 1.
+        let script = format!("sh -c 'kill -KILL 1' && echo signalled && ls {root}");
+        let output = run_in_user_namespace(
+            &namespace.user_path(),
+            &[(CloneFlags::CLONE_NEWPID, keeper.path())],
+            &["sh", "-c", &script],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "signalled",
+            "{:?}",
+            output
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+            "{:?}",
+            output
+        );
+        // Nor can it join the keeper's mount namespace.
+        let error = run_in_user_namespace(
+            &namespace.user_path(),
+            &[(
+                CloneFlags::CLONE_NEWNS,
+                format!("/proc/{}/ns/mnt", keeper.pid),
+            )],
+            &["true"],
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert!(keeper.is_running());
+        keeper.stop_and_reap();
     }
 
     #[tokio::test]

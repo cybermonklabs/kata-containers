@@ -146,7 +146,11 @@ struct AgentOpts {
 enum SubCommand {
     Init {},
     #[clap(hide = true)]
-    Pause {},
+    Pause {
+        /// The user namespace to own the new PID namespace
+        #[clap(long)]
+        user_namespace: Option<String>,
+    },
     #[clap(hide = true)]
     HoldNamespaces {},
 }
@@ -417,8 +421,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         exit(0);
     }
 
-    if let Some(SubCommand::Pause {}) = args.subcmd {
-        namespace::run_pidns_keeper()?;
+    if let Some(SubCommand::Pause { user_namespace }) = &args.subcmd {
+        namespace::run_pidns_keeper(user_namespace.as_deref().map(Path::new))?;
         return Ok(());
     }
 
